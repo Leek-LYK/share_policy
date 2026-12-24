@@ -1,5 +1,6 @@
 """Deterministic full-clip EMA evaluation under the selected tracking protocol."""
 import argparse
+import os
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -320,6 +321,13 @@ def score_rollouts(spec, slots, morph, robot, policy, config, device, entries, v
     recovery = PushRecovery(push_steps, target_steps) if recovery_rows is not None else None
     recovery_start, recovery_end = (min(push_times), max(push_times) + RECOVERY_STEPS) if recovery else (0, 0)
     rollout_cap = max(cap, recovery_end)
+    if (os.environ.get("MIMIC_EVAL_GRAPH") == "1" and device.type == "cuda"
+            and hybrid and controller is None and push_speed is None and recovery is None):
+        from .eval_graph import tracking_rollout
+        tracking_rollout(env, mdp, slots, morph, mask, policy, robot, training, target_steps,
+                         active, reward_sums, steps, completed, error_sums if tracking_rows is not None else None,
+                         rollout_cap)
+        rollout_cap = 0
     for step in range(rollout_cap):
         if step in push_times:
             pushed = active[0] & (push_steps == step)
@@ -396,10 +404,18 @@ def score_rows(entries, results, common, metric, *, push_speed=None):
     return rows
 
 
+def evaluation_shards(dataset, robot_ids, split):
+    path = project_path(dataset["packed_index"])
+    if split != "train":
+        return SeedShards(path.parent / split / "index.json", robot_ids, split=split)
+    return SeedShards(path, robot_ids, shards_per_batch=dataset.get("shards_per_batch", 1),
+                      host_packed=dataset.get("host_packed", False) and not dataset.get("shared_lie_resets", False))
+
+
 def worker(rank, checkpoint, output, max_clips, max_frames, metric, common_only, robot_ids,
            rollout_clips, rollout_frames, clip_keys=None, device_type="cuda", live_workers=0,
            largest_batches_first=False, robot_rollout_budgets=None, exclude_head_tracking=False,
-           push_speed=None, measure_recovery=False, epa_horizon=None, tracking_errors=False, g1_bundle=None):
+           push_speed=None, measure_recovery=False, epa_horizon=None, tracking_errors=False, g1_bundle=None, split="train"):
     use_cuda = device_type == "cuda"
     device = torch.device("cuda", rank) if use_cuda else torch.device("cpu")
     if use_cuda:
@@ -426,9 +442,7 @@ def worker(rank, checkpoint, output, max_clips, max_frames, metric, common_only,
         controller = BundleController(g1_bundle, specs[index], device)
         specs[index] = controller.spec
     dataset = cfg["dataset"]
-    shards = SeedShards(project_path(dataset["packed_index"]), [spec.id for spec in specs],
-                       shards_per_batch=dataset.get("shards_per_batch", 1),
-                       host_packed=dataset.get("host_packed", False) and not dataset.get("shared_lie_resets", False))
+    shards = evaluation_shards(dataset, [spec.id for spec in specs], split)
     catalogs, arrays, common = load_catalog(shards, specs)
     selection = common if common_only else clip_keys
     if selection is not None:
@@ -591,6 +605,7 @@ def finish(run, output, metadata, metric, common_only):
     common_sets = []
     for robot, expected in metadata["corpus_clips"].items():
         rows = [row for path in sorted((output / "batches").glob(f"{robot}_*.json"))
+                if path.stem.rsplit("_", 1)[0] == robot
                 for row in json.loads(path.read_bytes())]
         if len(rows) != expected or len({motion_key(row) for row in rows}) != expected:
             raise ValueError(f"{robot}: expected {expected} distinct clips, got {len(rows)} scores")
@@ -607,6 +622,8 @@ def finish(run, output, metadata, metric, common_only):
     report = dict(metadata, metrics=statistics) if metric in PAIRED_METRICS else dict(metadata, **statistics[metric])
     save_json(output / "summary.json", report, indent=2)
     backend_suffix = "_no_head" if metadata.get("exclude_head_tracking") else ""
+    if "split" in metadata:
+        backend_suffix += f"_{metadata['split']}"
     if metadata.get("simulator") == "MuJoCo CPU":
         backend_suffix += "_cpu"
     if "push" in metadata:
@@ -632,12 +649,22 @@ def finish(run, output, metadata, metric, common_only):
     print(f"Saved {output / 'summary.json'}", flush=True)
 
 
+def _sha256_stream(file):
+    """Compute a SHA-256 digest in bounded memory on Python 3.10+."""
+    digest = hashlib.sha256()
+    while chunk := file.read(1024 * 1024):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda",
                         help="Use MuJoCo on CPU or MuJoCo Warp on all visible GPUs")
     parser.add_argument("--iteration", type=int, help="Evaluate this archived iteration. Default: latest checkpoint.")
+    parser.add_argument("--split", choices=("train", "validation", "test"), default="train",
+                        help="Use the training bank or a sibling packed holdout index.")
     parser.add_argument("--robot", metavar="ID",
                         help="Evaluate one checkpoint robot, for example g1, roban, or t800. Default: all.")
     parser.add_argument("--max-clips", type=int, default=4096)
@@ -721,9 +748,9 @@ def main():
         if min(budget) < 1:
             parser.error("Robot rollout limits must be positive integers")
         robot_rollout_budgets[robot] = budget
-    data = SeedShards(project_path(cfg["dataset"]["packed_index"]), robot_ids)
+    data = evaluation_shards(cfg["dataset"], robot_ids, args.split)
     with checkpoint.open("rb") as file:
-        digest = hashlib.file_digest(file, "sha256").hexdigest()
+        digest = _sha256_stream(file)
     protocols = dict(
         tracking="Full-motion tracking reward and pelvis height/tilt termination; entire-reference normalization",
         keypoint="Keypoint tracking reward and hard termination; entire-reference normalization",
@@ -763,6 +790,11 @@ def main():
     if cfg["training"].get("uni_aligned", False):
         metadata["policy_matmul_dtype"] = "bfloat16" if use_cuda and cfg["world_model"]["amp"] == "bf16" else "float32"
     suffix = "_common" if args.common_only else ""
+    if args.split != "train":
+        metadata["split"] = args.split
+        metadata["training_dataset_sha256"] = metadata["dataset_sha256"]
+        metadata["dataset_sha256"] = hashlib.sha256(data.path.read_bytes()).hexdigest()
+        suffix += f"_{args.split}"
     if clip_list_sha:
         metadata["clip_list_sha256"] = clip_list_sha
         suffix += f"_list_{clip_list_sha[:12]}"
@@ -802,22 +834,34 @@ def main():
         metadata["seed_catalog_checkpoint"] = str(checkpoint)
         model = bundle / "policy.onnx"
         with model.open("rb") as file:
-            digest = hashlib.file_digest(file, "sha256").hexdigest()
+            digest = _sha256_stream(file)
         metadata.update(checkpoint=str(model), checkpoint_sha256=digest, checkpoint_iteration=320000,
                         actor="uploaded 320k G1 Actor, 2 s gyroscope heading feedback", policy_matmul_dtype="float32")
         metadata["sim2sim_bundle"] = str(bundle)
         metadata["bundle_inputs_sha256"] = {}
         for name in ("controller.py", "interface.json", "model/scene.xml"):
             with (bundle / name).open("rb") as file:
-                metadata["bundle_inputs_sha256"][name] = hashlib.file_digest(file, "sha256").hexdigest()
+                metadata["bundle_inputs_sha256"][name] = _sha256_stream(file)
         iteration = 320000
         run = bundle.parent
+    # Keep experimental graph results isolated from reference batches.
+    if os.environ.get("MIMIC_EVAL_GRAPH") == "1":
+        suffix += "_graph"
     output = run / f"eval_seed_{args.metric}" / f"iter_{iteration:06d}{suffix}"
     for directory in ("batches", "claims", "partials"):
         (output / directory).mkdir(exist_ok=True, parents=True)
+    # Serialize coordinators targeting the same run. Workers still use their
+    # own per-batch locks. Keep this descriptor alive through finish().
+    coordinator = (output / "coordinator.lock").open("a")
+    fcntl.flock(coordinator, fcntl.LOCK_EX)
     job = output / "evaluation.json"
     if job.exists() and json.loads(job.read_bytes()) != metadata:
         parser.error(f"Evaluation inputs differ from the existing batches in {output}")
+    if (args.progress_json and job.exists() and (output / "summary.json").exists()
+            and (output / "progress.json").exists()
+            and json.loads((output / "progress.json").read_bytes()).get("status") == "completed"):
+        print(f"Already evaluated {iteration} in {output}", flush=True)
+        return
     save_json(job, metadata, indent=2)
     label = f"{processes} GPU(s)" if use_cuda else "CPU"
     print(f"Checkpoint {iteration} | {metadata['corpus_clips']} | {label}", flush=True)
@@ -831,7 +875,7 @@ def main():
                                       processes if args.progress_json else 0, args.largest_batches_first,
                                       robot_rollout_budgets, exclude_head_tracking, args.push_speed,
                                       args.measure_recovery, args.epa_horizon, args.tracking_errors,
-                                      args.g1_sim2sim_bundle.resolve() if args.g1_sim2sim_bundle else None),
+                                      args.g1_sim2sim_bundle.resolve() if args.g1_sim2sim_bundle else None, args.split),
                         nprocs=processes, join=not args.progress_json)
         if args.progress_json:
             while not workers.join(timeout=5):

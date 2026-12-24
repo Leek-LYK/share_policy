@@ -61,7 +61,8 @@ def read_reference(path, spec, entry):
                 p, quat, q = data["root_pos"], data["root_quat"], data["dof_pos"]
             else:
                 raise ValueError(f"Unknown reference format {kind}")
-            key = next((k for k in ("joint_names", "robot_joint_names") if k in data), None)
+            keys = ("robot_joint_names", "joint_names") if kind == "qpos_npz" else ("joint_names", "robot_joint_names")
+            key = next((k for k in keys if k in data), None)
             names = (tuple(n.decode() if isinstance(n, bytes) else str(n) for n in data[key])
                      if key else tuple(spec.reference.get("joint_names", ())))
             if set(names) != set(spec.joint_names) or len(names) != spec.J or q.shape[-1] != spec.J:
@@ -218,7 +219,8 @@ class SeedLibrary(MotionLib):
         self.training_clip_starts = self.clip_start[:self.training_clip_count]
         self.clip_end = self.clip_start + self.clip_len - 1
         self.num_frames = offset
-        self.clip_id = torch.repeat_interleave(torch.arange(len(entries), device=device), self.clip_len,
+        clip_dtype = torch.int32 if torch.is_tensor(packed) else torch.long
+        self.clip_id = torch.repeat_interleave(torch.arange(len(entries), device=device, dtype=clip_dtype), self.clip_len,
                                                output_size=offset)
         self.phase = tensor(np.concatenate(phases), device, torch.int8)
         self.lie_frames = tensor(lying_f, device, torch.long)
@@ -234,6 +236,12 @@ class SeedLibrary(MotionLib):
         values = np.concatenate(states) if packed is None else packed
         if values.shape != (offset, 13 + 2*spec.J):
             raise ValueError(f"{spec.id}: packed states and clip metadata disagree")
+        if torch.is_tensor(values):
+            # Native FP16 shards are already resident. ref_state/goal calculate
+            # root features only for sampled frames, avoiding 60 bytes/frame.
+            self._packed = values
+            self._rotation = None
+            return
         if not values.flags.writeable:
             values = values.copy()
         self._packed = torch.from_numpy(values)
@@ -337,13 +345,13 @@ def load_seed(manifest, robot_spec, device="cpu", split="train", cache_dtype="fl
 
 class SeedShards:
     def __init__(self, index, robot_ids, *, shared_lie_resets=False, shards_per_batch=1,
-                 host_packed=False, lazy_fk=False):
+                 host_packed=False, lazy_fk=False, gpu_partition=None, split="train"):
         self.path = Path(index)
         index_bytes = self.path.read_bytes()
         self.index = json.loads(index_bytes)
         if (self.index.get("format"), self.index.get("split"), self.index.get("control_hz")) != (
-                "seed_packed_v1", "train", 50):
-            raise ValueError("Expected a packed 50 Hz SEED training index")
+                "seed_packed_v1", split, 50):
+            raise ValueError(f"Expected a packed 50 Hz {split} index")
         self.names = sorted(self.index["shards"])
         if not self.names or any(not self.index["shards"][s].get(b, {}).get("clips")
                                  for s in self.names for b in robot_ids):
@@ -358,6 +366,13 @@ class SeedShards:
         shared_bank = host_packed or (lazy_fk and len(self.batches) == 1)
         self.host_cache = (self.path.parent / "host_cache" / hashlib.sha256(index_bytes).hexdigest()
                            if shared_bank else None)
+        self.gpu_partition = gpu_partition
+        if gpu_partition is not None:
+            rank, workers = gpu_partition
+            if (not 0 <= rank < workers <= len(self.names) or len(self.batches) != 1
+                    or host_packed or shared_lie_resets or not lazy_fk):
+                raise ValueError("Expected one full batch partitioned across CUDA ranks")
+            self.local_shards = range(len(self.names) * rank // workers, len(self.names) * (rank + 1) // workers)
         self.shared_lie_resets = shared_lie_resets
         self._reset_clips = {}
 
@@ -372,7 +387,7 @@ class SeedShards:
         record = self.index["shards"][self.names[shard]][robot.id]
         if hashlib.sha256(metadata).hexdigest() != record["metadata_sha256"]:
             raise ValueError(f"{folder}: metadata for {robot.id} differs from the training index")
-        values = np.load(folder / f"{robot.id}.npy", mmap_mode="r", allow_pickle=False)
+        values = np.load(folder / f"{robot.id}.npy", mmap_mode="c", allow_pickle=False)
         entries = json.loads(metadata)
         if len(values) != sum(row["length_50hz"] for row in entries):
             raise ValueError(f"{folder}: {robot.id} states and clip lengths disagree")
@@ -380,7 +395,8 @@ class SeedShards:
 
     def load(self, batch, robot, device, cache_dtype, *, host_cache_dtype=None):
         entries, chunks = [], []
-        for shard in self.batches[batch]:
+        shards = self.local_shards if self.gpu_partition is not None else self.batches[batch]
+        for shard in shards:
             rows, values = self.read(shard, robot)
             entries.extend(rows)
             chunks.append(values)
@@ -395,7 +411,32 @@ class SeedShards:
                 supplemental = len(rows)
                 entries.extend(rows)
                 chunks.extend(states)
-        if self.host_cache is not None:
+        if self.index.get("storage") == "fp16_shards":
+            if self.gpu_partition is not None:
+                if torch.device(device).type != "cuda" or cache_dtype != "float16":
+                    raise ValueError("GPU sharding requires a CUDA device and FP16")
+                bank = torch.empty((sum(map(len, chunks)), 13 + 2*robot.J), device=device, dtype=torch.float16)
+                offset = 0
+                for chunk in chunks:
+                    if chunk.dtype != np.float16 or chunk.shape[1:] != (bank.shape[1],):
+                        raise ValueError(f"{robot.id}: invalid native FP16 shard")
+                    bank[offset:offset+len(chunk)].copy_(torch.from_numpy(chunk))
+                    offset += len(chunk)
+                return SeedLibrary(robot, entries, device, cache_dtype, packed=bank, lazy_fk=True)
+            values = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+        elif self.gpu_partition is not None:
+            # The index-keyed FP16 file concatenates shards in sorted order. Map
+            # only for upload. Raw chunks remain available for ground-pose checks.
+            if torch.device(device).type != "cuda" or cache_dtype != "float16":
+                raise ValueError("GPU sharding requires a CUDA device and FP16")
+            counts = [self.index["shards"][name][robot.id]["frames"] for name in self.names]
+            bank = np.load(self.host_cache / "float16" / f"{robot.id}.npy", mmap_mode="c", allow_pickle=False)
+            if (bank.shape != (sum(counts), 13 + 2 * robot.J) or bank.dtype != np.float16
+                    or any(len(c) != counts[i] for c, i in zip(chunks, shards, strict=True))):
+                raise ValueError(f"{robot.id}: FP16 cache or shard sizes disagree with index")
+            start = sum(counts[:shards.start])
+            values = bank[start:sum(counts[:shards.stop])]
+        elif self.host_cache is not None:
             values = self._host_bank(robot.id, chunks, dtype=host_cache_dtype)
         else:
             values = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
@@ -410,20 +451,25 @@ class SeedShards:
         folder = self.host_cache if dtype == source_dtype else self.host_cache / dtype.name
         path = folder / f"{robot}.npy"
         shape = (sum(len(chunk) for chunk in chunks), chunks[0].shape[1])
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.with_suffix(".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        # Shared dataset caches are read-only for this checkout.
+        if path.resolve().is_relative_to("/cloud/share/datasets"):
             if not path.is_file():
-                partial = path.with_suffix(".partial")
-                print(f"Building shared host SEED bank for {robot}: {shape[0]:,} frames", flush=True)
-                bank = np.lib.format.open_memmap(partial, mode="w+", dtype=dtype, shape=shape)
-                offset = 0
-                for chunk in chunks:
-                    bank[offset:offset + len(chunk)] = chunk
-                    offset += len(chunk)
-                bank.flush()
-                del bank
-                partial.replace(path)
+                raise FileNotFoundError(f"Missing read-only shared cache: {path}")
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.with_suffix(".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not path.is_file():
+                    partial = path.with_suffix(".partial")
+                    print(f"Building shared host SEED bank for {robot}: {shape[0]:,} frames", flush=True)
+                    bank = np.lib.format.open_memmap(partial, mode="w+", dtype=dtype, shape=shape)
+                    offset = 0
+                    for chunk in chunks:
+                        bank[offset:offset + len(chunk)] = chunk
+                        offset += len(chunk)
+                    bank.flush()
+                    del bank
+                    partial.replace(path)
         values = np.load(path, mmap_mode="c", allow_pickle=False)
         if values.shape != shape or values.dtype != dtype:
             raise ValueError(f"{path}: host SEED bank shape or dtype disagrees with the index")

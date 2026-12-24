@@ -31,8 +31,8 @@ def goal_mask(mask):
 class SharedNorm(RunningNorm):
     """Upstream running norm with global moments and optional feature masks."""
     @torch.no_grad()
-    def update(self, x, mask=None):
-        if mask is None and not is_distributed():
+    def update(self, x, mask=None, *, pending=None):
+        if pending is None and mask is None and not is_distributed():
             return super().update(x)
         x = x.float()
         if mask is None:
@@ -48,16 +48,47 @@ class SharedNorm(RunningNorm):
                 count = count[0]
             mean = (x * mask).sum(0) / count.clamp_min(1)
             var = ((x - mean).square() * mask).sum(0) / count.clamp_min(1)
-        mean, var, count = merge_moments(mean, var, count)
-        total = self.count + count
-        denom = total.clamp_min(1)
-        delta = mean - self.mean
-        new_mean = self.mean + delta * count / denom
-        new_var = (self.var * self.count + var * count + delta.square() * self.count * count / denom) / denom
-        live = (self.count < self.max_count) & (count > 0)
-        self.mean.copy_(torch.where(live, new_mean, self.mean))
-        self.var.copy_(torch.where(live, new_var, self.var))
-        self.count.copy_(torch.where(live, total, self.count))
+        if pending is not None:
+            pending.append((self, mean, var, count.expand_as(mean)))
+            return
+        self.apply_moments(*merge_moments(mean, var, count))
+
+    def apply_moments(self, mean, var, count):
+        updated = _updated_stats(self.mean, self.var, self.count, self.max_count, mean, var, count)
+        for dest, src in zip((self.mean, self.var, self.count), updated, strict=True):
+            dest.copy_(src)
+
+
+def _updated_stats(old_mean, old_var, old_count, limit, mean, var, count):
+    total = old_count + count
+    denom = total.clamp_min(1)
+    delta = mean - old_mean
+    new_mean = old_mean + delta * count / denom
+    new_var = (old_var * old_count + var * count + delta.square() * old_count * count / denom) / denom
+    live = (old_count < limit) & (count > 0)
+    return (torch.where(live, new_mean, old_mean), torch.where(live, new_var, old_var),
+            torch.where(live, total, old_count))
+
+
+@torch.no_grad()
+def flush_moments(pending):
+    """Combine disjoint robot norms in one collective per control step."""
+    modules, means, variances, counts = zip(*pending)
+    sizes = [x.numel() for x in means]
+    merged = merge_moments(torch.cat(means), torch.cat(variances), torch.cat(counts))
+    limit = modules[0].max_count
+    if any(norm.max_count != limit for norm in modules):
+        for norm, mean, var, count in zip(modules, *(x.split(sizes) for x in merged), strict=True):
+            norm.apply_moments(mean, var, count if norm.count.ndim else count[0])
+        return
+    old = (torch.cat([n.mean for n in modules]), torch.cat([n.var for n in modules]),
+           torch.cat([n.count.expand_as(n.mean) for n in modules]))
+    mean, var, count = _updated_stats(*old, limit, *merged)
+    # Keep stable buffer addresses for captured policy and dynamics kernels.
+    torch._foreach_copy_([n.mean for n in modules], mean.split(sizes))
+    torch._foreach_copy_([n.var for n in modules], var.split(sizes))
+    torch._foreach_copy_([n.count for n in modules],
+                         [c if n.count.ndim else c[0] for n, c in zip(modules, count.split(sizes), strict=True)])
 
 
 class MaskedNorm(SharedNorm):
@@ -67,8 +98,8 @@ class MaskedNorm(SharedNorm):
         self.no_sync = no_sync
 
     @torch.no_grad()
-    def update(self, x, mask=None, robot=None):
-        super().update(x, mask)
+    def update(self, x, mask=None, robot=None, *, pending=None):
+        super().update(x, mask, pending=pending)
 
     def forward(self, x, robot=None):
         return super().forward(x)
@@ -84,8 +115,8 @@ class RobotNorm(nn.Module):
         self.bodies = nn.ModuleList([MaskedNorm(self.features, no_sync) for _ in range(nrobots)])
 
     @torch.no_grad()
-    def update(self, x, mask, robot):
-        self.bodies[robot].update(x[..., :self.features], mask[..., :self.features])
+    def update(self, x, mask, robot, *, pending=None):
+        self.bodies[robot].update(x[..., :self.features], mask[..., :self.features], pending=pending)
 
     def forward(self, x, robot):
         if robot is None:
@@ -127,15 +158,15 @@ class WorldModel(uni.WorldModel):
         return torch.cat((ones(mask, 12), mask, mask), -1)
 
     @torch.no_grad()
-    def observe(self, b, s, a, s1, context, morph, mask, *, live=None):
+    def observe(self, b, s, a, s1, context, morph, mask, *, live=None, pending=None):
         features = self.inputs(s, a, torch.cat((context, morph, mask), -1))
         input_mask = self.input_mask(mask, morph)
         if live is not None:
             input_mask = input_mask * live
-        self.in_norm.update(features, input_mask, b)
-        self.body_targets[b].update(self.targets(s, s1), live)
+        self.in_norm.update(features, input_mask, b, pending=pending)
+        self.body_targets[b].update(self.targets(s, s1), live, pending=pending)
         if self.body_increments is not None:
-            self.body_increments[b].update(self.increments(s, s1), live)
+            self.body_increments[b].update(self.increments(s, s1), live, pending=pending)
 
     def scales(self, ids):
         mean = torch.stack([n.mean for n in self.body_targets])[ids]
@@ -194,10 +225,10 @@ class Policy(uni.Policy):
                     self.reference_projection = nn.Linear(width, cfg["z_dim"])
 
     @torch.no_grad()
-    def observe(self, obs, goal, mask, robot=0):
-        self.obs_norm.update(obs, self.sensor_mask(mask), robot)
+    def observe(self, obs, goal, mask, robot=0, *, pending=None):
+        self.obs_norm.update(obs, self.sensor_mask(mask), robot, pending=pending)
         flat, valid = self.goal_features(goal, mask)
-        self.goal_norm.update(flat, valid, robot)
+        self.goal_norm.update(flat, valid, robot, pending=pending)
 
     def sensor_mask(self, mask):
         if self.sensor_only:

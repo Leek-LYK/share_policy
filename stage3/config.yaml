@@ -1,8 +1,8 @@
 # Inherits the model layout, dataset and normalization from --resume.
 robots:
-  - {id: g1, spec: configs/robots/g1.yaml, num_envs: 8192}
-  - {id: roban, spec: configs/robots/roban.yaml, num_envs: 16384}
-  - {id: t800, spec: configs/robots/t800.yaml, num_envs: 8192}
+  - {id: g1, spec: /cloud/share/datasets/train/config/g1.yaml, num_envs: 8192}
+  - {id: roban, spec: /cloud/share/datasets/train/config/roban.yaml, num_envs: 16384}
+  - {id: t800, spec: /cloud/share/datasets/train/config/t800.yaml, num_envs: 8192}
 
 dataset:
   lazy_fk: true

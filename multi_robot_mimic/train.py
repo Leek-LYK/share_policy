@@ -35,11 +35,12 @@ from .collection import ActionExploration, collection_settings, include_additive
 from .discriminator import ExpertPairs, condition, discriminator_loss
 from .distributed import merge_moments, training_device
 from .getup import GetupResetSampler
+from .fast_getup import TrainingGraph, collection_norms_frozen, sensor_observation
 from .guards import LossGuard
 from .hybrid_sampling import HybridResetSampler
 from .hybrid_score import MotionTrackingScore
 from .instability import recovery_forecast_loss, recovery_window
-from .networks import Discriminator, Policy, Value, WorldModel
+from .networks import Discriminator, Policy, Value, WorldModel, flush_moments
 from .party_learning import gradient_consistency, imitation_weight, make_mirror, mirror_windows, value_gradient_target
 from .party_mdp import PartyTrainingMDP
 from .party_sampling import PartyMotionSampler
@@ -195,7 +196,7 @@ class Learner:
         robot_ids = [robot["id"] for robot in cfg["robots"]]
         active_ids = ppo_settings.get("robot_ids", robot_ids) if ppo_settings else robot_ids
         if self.getup:
-            active_ids = ["roban"]
+            active_ids = self.getup.get("robot_ids", ["roban"])
         self.active_robot_indices = [i for i, rid in enumerate(robot_ids) if rid in active_ids]
         unstable_fraction = self.stubborn.get("replay_unstable_fraction", 0.0) if self.stubborn else 0.0
         score = StubbornScore if self.stubborn else MotionTrackingScore
@@ -232,7 +233,9 @@ class Learner:
         self.sampler_stats = {}
         index = project_path(data["packed_index"]) if data.get("packed_index") else None
         shards_per_batch = data.get("shards_per_batch", 1)
+        self.gpu_sharded = data.get("gpu_sharded", False)
         self.shards = SeedShards(index, active_ids,
+                                gpu_partition=(self.rank, self.workers) if self.gpu_sharded else None,
                                 shared_lie_resets=data.get("shared_lie_resets", False),
                                 shards_per_batch=shards_per_batch,
                                 host_packed=data.get("host_packed", False),
@@ -269,6 +272,13 @@ class Learner:
             sm = SlotMap(spec, self.slots, device, sensor_only=self.sensor_only)
             mb = morphology(spec, self.slots, sm)
             motion = self.motion_for(spec)
+            if self.gpu_sharded and self.shards.index.get("storage") == "fp16_shards":
+                motion.kin.prepare_batched_fk()
+            if self.gpu_sharded:
+                shards = self.shards.local_shards
+                print(f"{motion._packed.device} {spec.id} shards [{shards.start},{shards.stop}) "
+                      f"{motion.training_clip_count} clips, {motion.num_frames} frames, "
+                      f"{motion._packed.nbytes / 2**30:.3f} GiB FP16", flush=True)
             if self.party:
                 mdp = PartyTrainingMDP(spec, motion, device, self.party, wrist_payload=self.payload_max)
             elif self.stubborn:
@@ -282,6 +292,8 @@ class Learner:
             env = RobotEnv(spec, mdp, n, self.sim, device, clip_start_partition=clip_start_partition,
                            reset_sampler=self.sampler_for(spec, mdp, n), paper_dynamics=paper_dynamics,
                            getup_push=getup_push, getup=self.getup, iteration=start_iteration)
+            env.reset_invalid_worlds = (self.hybrid_sampling and not ppo_settings and not self.getup and not self.stubborn
+                                        and device.type == "cuda" and hasattr(env, "qacc"))
             replay = None if ppo_settings else Replay(
                 cfg["replay"]["steps_per_env"], n, device, spec.J, env.xi.shape[-1],
                 unstable_fraction=unstable_fraction, getup=bool(self.getup))
@@ -353,6 +365,46 @@ class Learner:
         if self.w["compile"] and self.device.type == "cuda" and not ppo_settings:
             self.world_step = torch.compile(self.world.step)
             self.decode = torch.compile(self.decode)
+        fast_getup = self.t.get("fast_getup", False)
+        self.fast_tracking = self.t.get("fast_tracking", False)
+        if fast_getup and not self.getup:
+            raise ValueError("fast_getup requires Stage 3")
+        if self.fast_tracking and (self.getup or not self.full_motion or self.stubborn
+                                   or self.party or self.uni_aligned or self.w.get("wm_mirror")):
+            raise ValueError("fast_tracking requires Stage 2 full-motion tracking without mirroring")
+        self.pipeline_tracking = self.t.get("pipeline_tracking", False)
+        if self.pipeline_tracking and not (
+            self.fast_tracking and self.hybrid_sampling and self.sim["backend"] == "mjwarp"
+            and not self.v_clip and not self.v_guard and self.shards is not None
+            and len(self.shards.batches) == 1 and all(b.env.reset_invalid_worlds for b in self.bodies)
+        ):
+            raise ValueError("pipeline_tracking requires fast_tracking with one resident hybrid-return batch, "
+                             "MJWarp invalid-world checks and an unclipped, unguarded Value loss")
+        self.fast_graphs = self.fast_tracking or fast_getup
+        self.skip_collection_norms = False
+        if self.fast_graphs:
+            if not (self.sensor_only and self.robot_norm and self.gpu_sharded
+                    and self.noisy_observation_normalization and self.disc is None
+                    and self.device.type == "cuda" and not self.w["compile"] and self.w["no_sync"]
+                    and not self.w_guard and not self.w.get("recovery_forecast")
+                    and not self.clip_end_terminal and not self.bound_value and not self.obs_err):
+                raise ValueError("Graph training requires the sharded sensor-only GPU recipe without torch.compile")
+            for b in self.bodies:
+                b.motion.kin.prepare_batched_fk()
+                b.env.reward_graph = TrainingGraph()
+                b.action_graph = TrainingGraph()
+                if self.pipeline_tracking:
+                    # MJWarp graph allocations can reuse their scratch memory on
+                    # one stream. Concurrent physics graphs exhaust 48 GiB here.
+                    first = self.bodies[0].env
+                    b.env.warp_stream = first.warp_stream
+                    b.env.torch_warp_stream = first.torch_warp_stream
+                    b.env.reset_graph = TrainingGraph()
+                    b.env.read_graph = TrainingGraph()
+                    b.moments_graph = TrainingGraph()
+            self.value_graphs = {}
+            self.w_graph = TrainingGraph(self.world)
+            self.actor_graph = TrainingGraph(self.policy)
         self.compile_seconds = {}
         self.iteration = self.w_updates = self.joint_updates = self.value_updates = 0
         self.policy_resume_iteration = 0
@@ -390,7 +442,8 @@ class Learner:
             return StubbornResetSampler(mdp.motion, envs, self.stubborn, workers=self.workers)
         if self.hybrid_sampling:
             return HybridResetSampler(mdp.motion, envs, self.sim["ctrl_dt"], mdp.max_step_reward,
-                                      workers=self.workers)
+                                      # Different ranks own different bins. Only gradients are shared.
+                                      workers=1 if self.gpu_sharded else self.workers)
         if self.uni_aligned:
             sampler = UniResetSampler(mdp.motion, envs, self.t["gamma"], mdp.max_step_reward)
             self.restore_sampler(sampler, spec.id)
@@ -492,6 +545,9 @@ class Learner:
             self.finite(loss, f"{name} loss")
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        return self.apply_gradients(module, optimizer, max_norm, name, guard, loss, guard_loss)
+
+    def apply_gradients(self, module, optimizer, max_norm, name, guard=None, loss=None, guard_loss=None):
         average_gradients(module.parameters(), bucket_cache=self.grad_buckets)
         grad_norm = nn.utils.clip_grad_norm_(module.parameters(), max_norm)
         if guard is None:
@@ -511,49 +567,111 @@ class Learner:
         ramp = min(1.0, max(0.0, elapsed / duration))
         return env.apply_training_push(0.4 + 0.6 * ramp)
 
+    def _collection_action(self, i, b, history):
+        # Environment state tensors are updated in-place; only history moves.
+        e, m = b.env, b.slots
+        snapshot = e.state()
+        state = unflatten_state(snapshot)
+        obs = b.mdp.obs(state, e.a_prev, e.xi, e.f)
+        goal = m.actor_goal(b.mdp.actor_goal(e.f, self.ng, state[1]))
+        mask, mb = m.mask.expand(e.n, -1), b.morph.expand(e.n, -1)
+        if not self.noisy_observation_normalization:
+            self.policy.observe(m.observation(obs), goal, mask, i)
+        if self.t["observation_noise"]:
+            obs = b.mdp.add_noise(obs)
+        if self.noisy_observation_normalization and not self.full_motion:
+            # Reuse the same noisy input seen by the policy.
+            self.policy.observe(m.observation(obs), goal, mask, i)
+        obs = m.observation(obs).unsqueeze(1)
+        new_hist = torch.cat((history[:, 1:], obs), 1)
+        history = torch.where((e.ep_step == 0)[:, None, None], obs.expand_as(new_hist), new_hist)
+        a = m.unpack(self.policy(history, goal, mb, mask, i))
+        if self.pipeline_tracking:
+            executed, recorded = (a, None) if b.exploration is None else b.exploration(a)
+            return e.prepare_step(snapshot, executed, recorded), history, obs, goal
+        return a, history, obs, goal
+
+    def _transitions(self):
+        inflight = []
+        for i, b in zip(self.active_robot_indices, self.bodies, strict=True):
+            e = b.env
+            if e.robustness:
+                pushed = self.apply_collection_push(e)
+                if self.stubborn:
+                    b.replay.mark_boundary_before(pushed)
+            act = partial(self._collection_action, i, b)
+            if self.fast_tracking or self.skip_collection_norms:
+                command, b.history, obs, goal = b.action_graph(act, b.history)
+            else:
+                command, b.history, obs, goal = act(b.history)
+            if not self.pipeline_tracking:
+                executed, recorded = (command, None) if b.exploration is None else b.exploration(command)
+                yield i, b, obs, goal, e.step(executed, recorded_action=recorded)
+                continue
+            # Commands and snapshots stay on the main stream. Only the persistent
+            # MJWarp state is accessed on the shared simulation stream.
+            before = e.begin_step(command, defer=True)
+            inflight.append((i, b, obs, goal, before))
+        if inflight:
+            results = [b.env.read_step(before, deferred=True) for _, b, _, _, before in inflight]
+            # One host decision on the normal path. Preserve the full per-world
+            # diagnostics and MJWarp resets if any morphology is invalid.
+            invalid = bool(torch.stack([mask.any() for _, mask in results]).any())
+            for (i, b, obs, goal, before), result in zip(inflight, results, strict=True):
+                yield i, b, obs, goal, b.env.finish_step(before, result, check_invalid=invalid)
+
+    def _tracking_moments(self, i, b, obs, goal, s, a, s1, xi, invalid):
+        m, n = b.slots, b.env.n
+        mask, mb = m.mask.expand(n, -1), b.morph.expand(n, -1)
+        pending = []
+        self.policy.observe(obs.squeeze(1), goal, mask, i, pending=pending)
+        self.world.observe(i, m.state(unflatten_state(s)), m.pack(a), m.state(unflatten_state(s1)),
+                           m.context(xi, self.payload_max), mb, mask, live=(~invalid)[:, None], pending=pending)
+        return pending
+
     @torch.no_grad()
     def collect(self, steps):
         for _ in range(steps):
-            for i, b in zip(self.active_robot_indices, self.bodies, strict=True):
+            pending = [] if self.fast_tracking and not self.skip_collection_norms else None
+            for i, b, obs, goal, tr in self._transitions():
                 e, m = b.env, b.slots
-                if e.robustness:
-                    pushed = self.apply_collection_push(e)
-                    if self.stubborn:
-                        b.replay.mark_boundary_before(pushed)
-                state = unflatten_state(e.state())
-                obs = b.mdp.obs(state, e.a_prev, e.xi, e.f)
-                goal = m.actor_goal(b.mdp.actor_goal(e.f, self.ng, state[1]))
-                mask, mb = m.mask.expand(e.n, -1), b.morph.expand(e.n, -1)
-                if not self.noisy_observation_normalization:
-                    self.policy.observe(m.observation(obs), goal, mask, i)
-                if self.t["observation_noise"]:
-                    obs = b.mdp.add_noise(obs)
-                if self.noisy_observation_normalization and not self.full_motion:
-                    # Reuse the same noisy input seen by the policy.
-                    self.policy.observe(m.observation(obs), goal, mask, i)
-                obs = m.observation(obs).unsqueeze(1)
-                new_hist = torch.cat((b.history[:, 1:], obs), 1)
-                b.history = torch.where((e.ep_step == 0)[:, None, None], obs.expand_as(new_hist), new_hist)
-                a = m.unpack(self.policy(b.history, goal, mb, mask, i))
-                if b.exploration is None:
-                    tr = e.step(a)
-                else:
-                    executed, recorded = b.exploration(a)
-                    tr = e.step(executed, recorded_action=recorded)
                 b.replay.add(tr)
-                if self.noisy_observation_normalization and self.full_motion:
-                    # Include this sensor sample after the action has been collected.
-                    self.policy.observe(obs.squeeze(1), goal, mask, i)
                 b.rollout_returns.add(tr)
                 b.last_reward = tr["r"].mean()
                 b.terminated.add_(tr["terminated"].sum())
                 b.truncated.add_(tr["truncated"].sum())
-                live = (~tr["invalid"])[:, None] if self.getup else None
+                if self.skip_collection_norms:
+                    continue
+                if self.pipeline_tracking:
+                    pending.extend(b.moments_graph(partial(self._tracking_moments, i, b), obs, goal,
+                                                   tr["s"], tr["a"], tr["s1"], tr["xi"], tr["invalid"]))
+                    continue
+                mask, mb = m.mask.expand(e.n, -1), b.morph.expand(e.n, -1)
+                if self.noisy_observation_normalization and self.full_motion:
+                    self.policy.observe(obs.squeeze(1), goal, mask, i, pending=pending)
+                live = (~tr["invalid"])[:, None] if "invalid" in tr else None
                 self.world.observe(i, m.state(unflatten_state(tr["s"])), m.pack(tr["a"]),
                                    m.state(unflatten_state(tr["s1"])), m.context(tr["xi"], self.payload_max),
-                                   mb, mask, live=live)
+                                   mb, mask, live=live, pending=pending)
+            # Each robot uses its own statistics. Finish the updates before the
+            # next control step, after all actions have read the previous ones.
+            if pending:
+                flush_moments(pending)
 
     def update_w(self, *, report_recovery=False):
+        if not self.fast_graphs:
+            return self._world_backward(report_recovery=report_recovery)
+        ns = sizes(self.local_batch(self.w["batch_windows"]), len(self.bodies))
+        if self.fast_tracking:
+            indices = [b.replay.tracking_indices(n, self.w["window"] - 1)
+                       for b, n in zip(self.bodies, ns, strict=True)]
+        else:
+            indices = [b.replay.getup_indices(n, self.w["window"]) for b, n in zip(self.bodies, ns, strict=True)]
+        metrics = self.w_graph(self._world_backward, indices)
+        self.w_updates += self.apply_gradients(self.world, self.opt_w, self.w["grad_clip_norm"], "W")
+        return metrics
+
+    def _world_backward(self, indices=None, *, report_recovery=False):
         # The tracking model predicts seven transitions from eight states.
         k = self.w["window"] - int(self.full_motion and not self.getup)
         ns = sizes(self.local_batch(self.w["batch_windows"]), len(self.bodies))
@@ -562,7 +680,11 @@ class Learner:
         forecast = self.w.get("recovery_forecast")
         recovery = []
         for i, b, n in zip(self.active_robot_indices, self.bodies, ns, strict=True):
-            row = b.replay.sample_window(n, k, push_lookback=forecast["push_lookback"] if forecast else 0)
+            if indices is None:
+                row = b.replay.sample_window(n, k, push_lookback=forecast["push_lookback"] if forecast else 0)
+            else:
+                window = b.replay.tracking_window if self.fast_tracking else b.replay.getup_window
+                row = window(indices[len(states)])
             if b.mirror is not None:
                 mirror_windows(row, int(n*self.w["wm_mirror"]), b.mirror)
             sm = b.slots
@@ -587,7 +709,13 @@ class Learner:
                 frames = (row["f"] + 1).minimum(b.motion.clip_end[b.motion.clip_id[row["f"]]])
                 termination_rows.append((b.motion.ref_state(frames), row["terminated"], row["mask"] & ~row["immune"]))
             ids += [i]*n
-        ids = torch.tensor(ids, device=self.device)
+        if indices is None:
+            ids = torch.tensor(ids, device=self.device)
+        else:
+            # Construct once outside graph capture, avoiding a CPU->GPU copy on replay.
+            if not hasattr(self, "_world_ids"):
+                self._world_ids = torch.tensor(ids, device=self.device)
+            ids = self._world_ids
         s, s1 = cat_states(states), cat_states(targets)
         a, ctx, mask, mb = map(torch.cat, (actions, contexts, masks, morphs))
         mean, std, errstd = self.world.scales(ids)
@@ -630,8 +758,13 @@ class Learner:
             extra, forecast_metrics = recovery_forecast_loss(predicted, s1, torch.cat(valid),
                                                              torch.cat(recovery), forecast["horizons"])
             training_loss = loss + forecast["loss_weight"] * extra
-        self.w_updates += self.fit_step(training_loss, self.world, self.opt_w, self.w["grad_clip_norm"],
-                                        self.w_guard, "W", guard_loss=loss)
+        if indices is not None:
+            self.finite(training_loss, "W loss")
+            self.opt_w.zero_grad(set_to_none=True)
+            training_loss.backward()
+        else:
+            self.w_updates += self.fit_step(training_loss, self.world, self.opt_w, self.w["grad_clip_norm"],
+                                            self.w_guard, "W", guard_loss=loss)
         reporting_scale = k if self.party or self.uni_aligned else 1
         metrics = {"wm_loss": loss.detach()/reporting_scale, "wm8": torch.stack(final).mean().detach()}
         metrics.update(forecast_metrics)
@@ -670,7 +803,7 @@ class Learner:
         if self.stubborn:
             active = [(i, b, None) for i, b in zip(self.active_robot_indices, self.bodies, strict=True)]
         else:
-            eligible = [b.replay.eligible(b.motion.clip_end[b.motion.clip_id], 1 if hold_reference else h)
+            eligible = [b.replay.eligible(b.motion.clip_end, 1 if hold_reference else h, clip_id=b.motion.clip_id)
                         for b in self.bodies]
             ready = torch.stack([starts.any() for starts in eligible]).to(torch.int32)
             if self.workers > 1:
@@ -736,8 +869,7 @@ class Learner:
                 per_step += self.sim["ctrl_dt"] * self.d["style_weight"] * self.disc.style_max
             caps = (discounted_cap(time_left, gamma, per_step) if time_left is not None else
                     per_step / (1 - gamma))
-        large = self.device.type == "cuda" and len(mask) > 512
-        states, commands = [s], [prev]
+        large = self.device.type == "cuda" and len(mask) > 512 and not self.fast_graphs
         auxiliary_metrics, gradient_batches = {}, []
         for b, _, start, _, _ in batches:
             if "unstable" in start:
@@ -745,7 +877,20 @@ class Learner:
         frozen = [self.world, self.value]
         if self.disc is not None:
             frozen.append(self.disc)
-        with self.timer.stage("imagination"), _frozen_parameters(frozen):
+
+        def actor_backward(s, prev, obs, ctx, mask, mb, goals, preview, ids, mean, std, frames, immune_flags, offsets):
+            if not immune_flags:
+                immune_flags = [None] * len(batches)
+            states, commands = [s], [prev]
+            stats = {}
+            if self.fast_graphs:
+                default = torch.cat([b.slots.pack(b.mdp.default_q).expand(n, -1)
+                                     for (b, *_), n in zip(batches, ns, strict=True)])
+                offset = torch.cat([b.slots.pack(x[:, 1:1+b.spec.J])
+                                    for (b, *_), x in zip(batches, offsets, strict=True)])
+                noise = (torch.cat([b.slots.observation(b.mdp.obs_noise).expand(n, -1)
+                                    for (b, *_), n in zip(batches, ns, strict=True)])
+                         if self.noisy_imagination else None)
             if not self.sensor_only:
                 with torch.autocast("cuda", torch.bfloat16, enabled=self.hybrid_bf16):
                     z = self.policy.encode(goals[:-1], mask, ids)
@@ -772,7 +917,10 @@ class Learner:
                     s = self.world_step(s, a, ctx, mb, mask, mean, std, ids)
                 states.append(s)
                 commands.append(a)
-                if k + 1 < h:
+                if k + 1 < h and self.fast_graphs:
+                    o = sensor_observation(s, a, mask, offset, default, noise)
+                    obs = torch.cat((obs[:, 1:], o.unsqueeze(1)), 1)
+                elif k + 1 < h:
                     observations = []
                     for b, ix, _, f, xi in batches:
                         native = b.slots.native_state(take(s, ix))
@@ -789,11 +937,11 @@ class Learner:
             all_a = torch.stack(commands)
             rewards, style_rewards, dones, inputs, input_masks = [], [], [], [], []
             end_inputs, end_masks = [], []
-            for b, ix, start, f, _ in batches:
+            for (b, ix, start, _, _), f, immune_flag in zip(batches, frames, immune_flags, strict=True):
                 shared_s = take(all_s, (slice(None), ix))
                 native = b.slots.native_state(shared_s)
                 a = b.slots.unpack(all_a[:, ix])
-                base, style, done = self.imagined_reward(b, native, a, f, large, immune=start.get("immune"))
+                base, style, done = self.imagined_reward(b, native, a, f, large, immune=immune_flag)
                 rewards.append(base)
                 if style is not None:
                     style_rewards.append(style)
@@ -817,10 +965,10 @@ class Learner:
                     v_in, v_mask = self.value.features(shared_s, ref, goals[:, ix],
                                                        mb[ix].expand(h+1, -1, -1), mask[ix].expand(h+1, -1, -1))
                     if self.getup:
-                        immune = start["immune"].view(1, -1, 1).expand(h+1, -1, -1)
+                        immune = immune_flag.view(1, -1, 1).expand(h+1, -1, -1)
                         v_in = torch.cat((v_in, immune.to(v_in.dtype)), -1)
                         v_mask = torch.cat((v_mask, torch.ones_like(immune, dtype=v_mask.dtype)), -1)
-                        auxiliary_metrics[f"imag/{b.spec.id}/immune_fraction"] = immune.float().mean()
+                        stats[f"imag/{b.spec.id}/immune_fraction"] = immune.float().mean()
                 inputs.append(v_in)
                 input_masks.append(v_mask)
             base, done = torch.cat(rewards, 1), torch.cat(dones, 1)
@@ -847,7 +995,7 @@ class Learner:
             bootstrap_clipped = (raw_end_value != end_value.detach()).float().mean()
             if time_left is not None:
                 end_value = torch.where(time_left[-1] > 0, end_value, 0.)
-            if self.party:
+            if self.party or self.fast_graphs:
                 objective, cont, _ = actor_objective(r, done, end_value, gamma, loop_cumprod=True)
             else:
                 objective, _, cont = actor_return(r, done, end_value, gamma)
@@ -868,6 +1016,20 @@ class Learner:
                 self.finite(pi_loss, "Actor loss")
             self.opt_p.zero_grad(set_to_none=True)
             pi_loss.backward()
+            return (pi_loss, v_in, v_mask, r, done, cont, physical_done, raw_end_value, end_value,
+                    bootstrap_clipped, objective, base, style, stats, (states, all_s, all_a) if gc_on else None)
+
+        with self.timer.stage("imagination"), _frozen_parameters(frozen):
+            args = (s, prev, obs, ctx, mask, mb, goals, preview if self.sensor_only else None, ids, mean, std,
+                    [f for _, _, _, f, _ in batches], [st["immune"] for _, _, st, _, _ in batches] if self.getup else [],
+                    [xi for _, _, _, _, xi in batches])
+            if self.fast_graphs and len(active) == len(self.bodies):
+                result = self.actor_graph(actor_backward, *args)
+            else:
+                result = actor_backward(*args)
+            (pi_loss, v_in, v_mask, r, done, cont, physical_done, raw_end_value, end_value,
+             bootstrap_clipped, objective, base, style, stats, gc_data) = result
+            auxiliary_metrics.update(stats)
             average_gradients(self.policy.parameters(), bucket_cache=self.grad_buckets)
             grad_norm = nn.utils.clip_grad_norm_(self.policy.parameters(), 1.0)
             nn.utils.clip_grad_value_(self.policy.parameters(), 0.1)
@@ -880,7 +1042,8 @@ class Learner:
                     return {"imagination_robots": len(active), "pi_skipped_nonfinite": 1}
             else:
                 self.finite(grad_norm, "Actor/goal encoder gradient")
-            if gc_on:
+            if gc_data is not None:
+                states, all_s, all_a = gc_data
                 gradient_batches = self.gradient_batches(active, batches, states, all_s, all_a, goals, ctx,
                                                          r.detach(), done.detach(), cont.detach(), end_value.detach())
             self.opt_p.step()
@@ -1029,13 +1192,31 @@ class Learner:
             return base, style, logits.sigmoid()
         return base, style, b.mdp.soft_termination(post, f[1:])
 
+    @staticmethod
+    def _value_loss(prediction, target, weights, lengths):
+        error = (prediction - target).square()
+        return torch.stack([
+            (w * e).sum() / w.sum().clamp_min(1e-8)
+            for e, w in zip(error.split(lengths), weights.split(lengths), strict=True)
+        ]).mean()
+
+    def _value_backward(self, lengths, x, mask, ids, target, weights):
+        loss = self._value_loss(self.value(x, mask, ids), target, weights, lengths)
+        self.finite(loss, "Value loss")
+        self.opt_v.zero_grad(set_to_none=True)
+        loss.backward()
+        return loss.detach()
+
     def fit_value(self, x, mask, rewards, done, cont, robot_sizes, caps, ids, robots, gradient_batches=()):
         with torch.no_grad():
             norm_x, norm_mask = (x[..., :-1], mask[..., :-1]) if self.getup else (x, mask)
             if self.robot_norm:
+                pending = [] if self.pipeline_tracking else None
                 for robot, features, valid in zip(robots, norm_x.split(robot_sizes, 1), norm_mask.split(robot_sizes, 1),
                                                   strict=True):
-                    self.value.norm.update(features, valid, robot)
+                    self.value.norm.update(features, valid, robot, pending=pending)
+                if pending:
+                    flush_moments(pending)
             else:
                 self.value.norm.update(norm_x, norm_mask)
             values = self.value(x, mask, ids)
@@ -1075,18 +1256,22 @@ class Learner:
         for epoch in range(self.t["value_epochs"]):
             batches = fixed_batches if fixed_batches is not None else value_minibatches(*minibatch_args)
             for parts in batches:
-                lengths = [len(part) for part in parts]
+                lengths = tuple(len(part) for part in parts)
                 idx = torch.cat(parts)
+                if self.pipeline_tracking and not gradient_batches:
+                    if lengths not in self.value_graphs:
+                        self.value_graphs[lengths] = TrainingGraph(self.value)
+                    loss = self.value_graphs[lengths](partial(self._value_backward, lengths),
+                                                     x[idx], mask[idx], row_robots[idx], target[idx], weights[idx])
+                    self.value_updates += self.apply_gradients(self.value, self.opt_v, 1.0, "Value")
+                    losses.append(loss.clone())
+                    continue
                 prediction = self.value(x[idx], mask[idx], row_robots[idx])
                 if self.v_clip:
                     prediction = prediction * self.value_std + self.value_mean
                     if not self.v_clip_raw:
                         prediction = prediction.clamp(-self.v_clip, self.v_clip)
-                error = (prediction - target[idx]).square()
-                loss = torch.stack([
-                    (w * e).sum() / w.sum().clamp_min(1e-8)
-                    for e, w in zip(error.split(lengths), weights[idx].split(lengths), strict=True)
-                ]).mean()
+                loss = self._value_loss(prediction, target[idx], weights[idx], lengths)
                 total = loss
                 if gradient_batches and epoch < self.party["v_gcons_epochs"]:
                     gradient_loss, err, cos = self.fit_gradient_batch(gradient_batches)
@@ -1108,7 +1293,7 @@ class Learner:
             totals[index] += (body.env.sim_steps // body.env.n) * self.cfg["robots"][index]["num_envs"]
         return totals
 
-    def checkpoint(self):
+    def checkpoint(self, partition_stats=None):
         result = dict(format=1, iteration=self.iteration, slots=self.slots, config=self.cfg,
                       manifest_sha256=self.manifest_hash, w_updates=self.w_updates, joint_updates=self.joint_updates,
                       value_updates=self.value_updates, step_accumulator=self.step_accumulator,
@@ -1129,6 +1314,8 @@ class Learner:
             }
             if self.ppo is not None:
                 result["stubborn_ppo_optimizer"] = self.ppo.algorithm.optimizer.state_dict()
+        elif self.gpu_sharded:
+            result["partition_sampler_stats"] = partition_stats
         elif self.hybrid_sampling:
             result["hybrid_sampler_stats"] = {
                 body.spec.id: body.env.reset_sampler.state_dict() for body in self.bodies
@@ -1148,10 +1335,18 @@ class Learner:
         if self.stubborn:
             for body in self.bodies:
                 body.env.reset_sampler.flush()
+        partition_stats = None
+        if self.gpu_sharded:
+            local = {b.spec.id: b.env.reset_sampler.state_dict() for b in self.bodies}
+            if self.workers == 1:
+                partition_stats = [local]
+            else:
+                partition_stats = [None] * self.workers if self.rank == 0 else None
+                dist.gather_object(local, partition_stats, dst=0)
         if self.rank != 0:
             return target
         tmp = target.with_suffix(".partial")
-        torch.save(self.checkpoint(), tmp)
+        torch.save(self.checkpoint(partition_stats), tmp)
         tmp.replace(target)
         if self.t.get("archive_checkpoints", False):
             archive = self.output / "checkpoints"
@@ -1256,6 +1451,12 @@ class Learner:
                     final.weight.zero_()
                     final.bias.zero_()
                 self.opt_v = self.optimizer(self.value, [self.value.net], "muon", betas=(0.9, 0.999))
+        elif not new_getup and (self.gpu_sharded or old["dataset"].get("gpu_sharded")):
+            stats = state.get("partition_sampler_stats")
+            if not self.gpu_sharded or not stats or len(stats) != self.workers:
+                raise ValueError("Resume training with the same GPU partition count")
+            for body in self.bodies:
+                body.env.reset_sampler.load_state_dict(stats[self.rank][body.spec.id])
         elif self.hybrid_sampling and not new_getup and "hybrid_sampler_stats" in state:
             for body in self.bodies:
                 body.env.reset_sampler.load_state_dict(state["hybrid_sampler_stats"][body.spec.id])
@@ -1477,6 +1678,11 @@ class Learner:
         start_iteration, end_iteration = self.iteration, self.t["iterations"]
         if start_iteration >= end_iteration:
             raise ValueError(f"Training end iteration must exceed the current iteration {start_iteration}")
+        if self.fast_graphs:
+            self.skip_collection_norms = collection_norms_frozen(
+                self.world, self.policy, self.bodies, self.active_robot_indices)
+            if self.rank == 0:
+                print(f"Training graphs enabled, collection norms frozen={self.skip_collection_norms}", flush=True)
         if self.rank == 0:
             (self.output / "resolved_config.json").write_text(json.dumps(self.cfg, indent=2))
             (self.output / "robot_layout.json").write_text(json.dumps({
@@ -1508,6 +1714,9 @@ class Learner:
 
     def world_training_iteration(self, i):
         self.rotate_shard(i)
+        if self.fast_graphs and not self.skip_collection_norms and i % 128 == 0:
+            self.skip_collection_norms = collection_norms_frozen(
+                self.world, self.policy, self.bodies, self.active_robot_indices)
         self.schedule_learning_rates(i)
         if self.cover_sampling:
             if self.shards is None:
@@ -1559,7 +1768,7 @@ class Learner:
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", type=Path,
-                    help="Configuration file. By default, use the resume checkpoint or stage2/config.yaml.")
+                    help="Configuration file. By default, use the resume checkpoint or /cloud/share/datasets/train/stage2_10r_mlp.yaml.")
     ap.add_argument("--output", type=Path)
     ap.add_argument("--device", default=None)
     ap.add_argument("--resume", type=Path)
@@ -1588,7 +1797,7 @@ def main():
     elif base is not None:
         cfg = base
     else:
-        cfg = load_config(project_path("stage2/config.yaml"))
+        cfg = load_config("/cloud/share/datasets/train/stage2_10r_mlp.yaml")
     if args.robots:
         requested = set(args.robots)
         cfg["robots"] = [r for r in cfg["robots"] if r["id"] in requested]

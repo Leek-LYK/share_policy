@@ -19,21 +19,21 @@ from .sim import RobotEnv
 
 
 @torch.inference_mode()
-def evaluate(checkpoint, keys):
+def evaluate(checkpoint, keys, robot="roban"):
     state = read_checkpoint(checkpoint)
     cfg = state["config"]
     training = cfg["training"]
     device = torch.device("cpu")
     _, specs, slots, morphs, policy, _ = models_from_checkpoint(state, include_world=False, eval_device=device)
     ids = [spec.id for spec in specs]
-    index = ids.index("roban")
+    index = ids.index(robot)
     spec = specs[index]
     slot = slots[index]
-    library = SeedShards(project_path(cfg["dataset"]["packed_index"]), ["roban"])
+    library = SeedShards(project_path(cfg["dataset"]["packed_index"]), [robot])
     catalogs, arrays, _ = load_catalog(library, [spec])
-    chunk = [catalogs["roban"][key] for key in keys]
+    chunk = [catalogs[robot][key] for key in keys]
     motion = SeedLibrary(spec, [row[1] for row in chunk], device, "float32",
-                         packed=read_packed_rollout(arrays, "roban", chunk))
+                         packed=read_packed_rollout(arrays, robot, chunk))
     mdp = MotionTrackingScore.from_training(spec, motion, device, training)
     set_benchmark_foot_friction(spec)
     sim = dict(cfg["sim"], backend="mujoco", max_episode_steps=500, robustness=None,
@@ -71,7 +71,7 @@ def evaluate(checkpoint, keys):
         seconds = (steps[steps > 0].double() * sim["ctrl_dt"]).tolist()
         poses[name] = dict(trials=len(steps), successes=len(seconds), upright_at_end=int(sustained.sum()),
                            mean_seconds=sum(seconds) / len(seconds) if seconds else None)
-    return dict(iteration=state["iteration"], poses=poses)
+    return dict(iteration=state["iteration"], robot=robot, poses=poses)
 
 
 
@@ -79,12 +79,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("checkpoints", nargs="+", type=Path)
+    parser.add_argument("--robot", action="append", help="Repeat to evaluate multiple robots (default: roban)")
     args = parser.parse_args()
     keys = sorted(key for key in read_clip_list(project_path("data/seed/benchmark_29.json"))[0] if "/walk_" in key[0])
     runs = []
     for checkpoint in args.checkpoints:
-        runs.append(evaluate(checkpoint, keys))
-        print(json.dumps(runs[-1]), flush=True)
+        for robot in args.robot or ["roban"]:
+            runs.append(evaluate(checkpoint, keys, robot))
+            print(json.dumps(runs[-1]), flush=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     save_json(args.output, dict(motions=keys, duration_s=10, hold_s=0.3, runs=runs), indent=2)
 

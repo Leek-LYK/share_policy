@@ -32,6 +32,9 @@ class Replay(ReplayBuffer):
         self.getup_starts = None
 
     def add(self, transition):
+        if "invalid" in transition and "invalid" not in self.data:
+            self.fields["invalid"] = self.fields["terminated"]
+            self.data["invalid"] = torch.zeros_like(self.data["terminated"])
         super().add(transition)
         self.unstable_cdf = None
         self.getup_starts = None
@@ -42,7 +45,8 @@ class Replay(ReplayBuffer):
             self.data["truncated"][(self.ptr - 1) % self.T] |= mask
 
     def _at(self, age, env, keys=None):
-        return {k: self.data[k][self._row(age), env] for k in (keys or self.fields)}
+        row = self._row(age)
+        return {k: self.data[k][row, env] for k in (keys or self.fields)}
 
     def _sample_flat(self, batch, age_count):
         limit = age_count * self.N
@@ -62,32 +66,66 @@ class Replay(ReplayBuffer):
         uniform[:reserved] = torch.where(indices < count, priority, uniform[:reserved])
         return uniform
 
-    def sample_window(self, batch, k=8, *, push_lookback=0):
+    def _getup_start(self, batch, k):
+        if self.getup_starts is None or self.getup_starts[0] != k:
+            times = self._row(torch.arange(self.size, device=self.device))
+            bad = self.data["cut"][times] | self.data["invalid"][times]
+            continuing = ~(bad | self.data["terminated"][times] | self.data["truncated"][times])
+            legal = ~bad[k - 1:]
+            for offset in range(k - 1):
+                legal &= continuing[offset:offset + len(legal)]
+            self.getup_starts = k, legal.flatten().nonzero().flatten()
+        candidates = self.getup_starts[1]
+        if not len(candidates):
+            raise ValueError("No complete Get-up dynamics window without a reset, push, or invalid transition")
+        flat = candidates[torch.randint(len(candidates), (batch, 1), device=self.device)]
+        age, env = flat // self.N, flat % self.N
+        return age, env
+
+    def getup_indices(self, batch, k):
+        """Resolve the mutable ring cursor before replaying a fixed CUDA graph."""
+        if self.size < k:
+            raise ValueError("Replay is shorter than the W window")
+        age, env = self._getup_start(batch, k)
+        return self._row(age + torch.arange(k, device=self.device)), env
+
+    def getup_window(self, indices):
+        # _getup_start excludes invalid transitions, impulses and all internal
+        # resets. An episode may end on the last transition, which stays valid.
+        rows = {key: self.data[key][indices] for key in ("s", "s1", "xi", "a", "f", "immune", "terminated")}
+        rows["mask"] = torch.ones_like(rows["terminated"])
+        return rows
+
+    def _window_start(self, batch, k):
         if self.size < k:
             raise ValueError("Replay is shorter than the W window")
         if "cut" in self.data:
-            if self.getup_starts is None or self.getup_starts[0] != k:
-                times = self._row(torch.arange(self.size, device=self.device))
-                bad = self.data["cut"][times] | self.data["invalid"][times]
-                continuing = ~(bad | self.data["terminated"][times] | self.data["truncated"][times])
-                legal = ~bad[k - 1:]
-                for offset in range(k - 1):
-                    legal &= continuing[offset:offset + len(legal)]
-                self.getup_starts = k, legal.flatten().nonzero().flatten()
-            candidates = self.getup_starts[1]
-            if not len(candidates):
-                raise ValueError("No complete Get-up dynamics window without a reset, push, or invalid transition")
-            flat = candidates[torch.randint(len(candidates), (batch, 1), device=self.device)]
-            age, env = flat // self.N, flat % self.N
+            age, env = self._getup_start(batch, k)
         elif self.unstable_fraction:
             flat = self._sample_flat(batch, self.size - k + 1)[:, None]
             age, env = flat // self.N, flat % self.N
         else:
             age = torch.randint(self.size - k + 1, (batch, 1), device=self.device)
             env = torch.randint(self.N, (batch, 1), device=self.device)
-        rows = self._at(age + torch.arange(k, device=self.device), env)
+        return age, env
+
+    def tracking_indices(self, batch, k):
+        age, env = self._window_start(batch, k)
+        return self._row(age + torch.arange(k, device=self.device)), env
+
+    def tracking_window(self, indices):
+        # The graph reads live ring storage at the rows sampled outside capture.
+        rows = {key: value[indices] for key, value in self.data.items()}
         done = rows["terminated"] | rows["truncated"]
         rows["mask"] = torch.cat((torch.ones_like(done[:, :1]), ~done[:, :-1]), -1).cumprod(-1).bool()
+        if "invalid" in rows:
+            rows["mask"] &= ~rows["invalid"]
+        return rows
+
+    def sample_window(self, batch, k=8, *, push_lookback=0):
+        age, env = self._window_start(batch, k)
+        indices = self._row(age + torch.arange(k, device=self.device)), env
+        rows = self.tracking_window(indices)
         if push_lookback:
             offsets = torch.arange(1, push_lookback + 1, device=self.device)
             previous = age - offsets
@@ -96,10 +134,10 @@ class Replay(ReplayBuffer):
             rows["after_push"] = (cut & same_episode & (previous >= 0)).any(dim=1)
         return rows
 
-    def eligible(self, clip_end, horizon=1):
+    def eligible(self, clip_end, horizon=1, *, clip_id=None):
         times = self._row(torch.arange(self.size, device=self.device))
         f = self.data["f"][times]
-        valid = f + horizon <= clip_end[f]
+        valid = f + horizon <= clip_end[f if clip_id is None else clip_id[f]]
         if "invalid" in self.data:
             valid &= ~self.data["invalid"][times]
         return valid.flatten()
@@ -129,6 +167,8 @@ class Replay(ReplayBuffer):
         nxt = self._at((age + 1).clamp(max=self.size - 1), env, ("a", "ep_step"))
         valid_next = ((age + 1 < self.size) & ~start["terminated"] & ~start["truncated"]
                       & (nxt["ep_step"] == start["ep_step"] + 1))
+        if "invalid" in self.data:
+            valid_next &= ~self.data["invalid"][self._row((age + 1).clamp(max=self.size - 1)), env]
         start["a1_valid"] = valid_next
         start["a1"] = nxt["a"] * valid_next[:, None]
         return start, history

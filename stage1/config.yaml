@@ -1,8 +1,8 @@
 # Robot specs, reference manifest, and simulation time step for data preparation.
 robots:
-  - {id: g1, spec: configs/robots/g1.yaml, num_envs: 128}
-  - {id: roban, spec: configs/robots/roban.yaml, num_envs: 128}
-  - {id: t800, spec: configs/robots/t800.yaml, num_envs: 128}
+  - {id: g1, spec: /cloud/share/datasets/train/config/g1.yaml, num_envs: 128}
+  - {id: roban, spec: /cloud/share/datasets/train/config/roban.yaml, num_envs: 128}
+  - {id: t800, spec: /cloud/share/datasets/train/config/t800.yaml, num_envs: 128}
 dataset:
   type: seed
   manifest: data/seed/manifest.yaml

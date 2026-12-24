@@ -32,7 +32,10 @@ class HybridResetSampler:
         self.velocity_width = torch.tensor((0.5, 0.5, 0.2, 0.52, 0.52, 0.78), device=device)
 
     def _set_probabilities(self, probabilities):
-        self.cdf = probabilities.cumsum(0, dtype=torch.float64)
+        # Captured resets read this address on every control step.
+        if not hasattr(self, "cdf"):
+            self.cdf = torch.empty_like(probabilities, dtype=torch.float64)
+        torch.cumsum(probabilities, 0, dtype=torch.float64, out=self.cdf)
         self.top_probability = probabilities.max()
 
     def sample(self, n, _reset):

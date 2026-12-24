@@ -8,6 +8,10 @@ from . import ROOT
 
 
 def project_path(path):
+    # Older checkpoints embed the original checkout's absolute robot spec.
+    path = Path(path)
+    if path.is_absolute() and path.parts[-4:] == ("share_policy", "runs", "base_config", "h1_2.yaml"):
+        path = Path("runs/base_config/h1_2.yaml")
     return (ROOT / path).resolve()
 
 
@@ -88,8 +92,13 @@ def validate(cfg, workers=1):
         raise ValueError("Packed SEED requires a positive shard_iterations")
     if "shards_per_batch" in data and not data.get("packed_index"):
         raise ValueError("shards_per_batch requires a packed SEED index")
+    gpu_sharded = data.get("gpu_sharded", False)
+    if gpu_sharded and (data.get("reset_sampling") != "hybrid_return" or cfg.get("stubborn")
+                        or sim["backend"] != "mjwarp" or data.get("host_packed") or not data.get("lazy_fk")
+                        or data.get("shared_lie_resets") or data.get("cache_dtype") != "float16"):
+        raise ValueError("GPU sharding requires MJWarp hybrid_return, lazy FK, FP16 and no host bank or supplemental clips")
     if data.get("reset_sampling") == "hybrid_return":
-        if not data.get("host_packed") or not data.get("packed_index") or data.get("partymimic_sampling"):
+        if not (data.get("host_packed") or gpu_sharded) or not data.get("packed_index") or data.get("partymimic_sampling"):
             raise ValueError("Return-based sampling requires the full packed SEED bank")
         if ((sim["lie_down_reset_prob"] and not sim.get("robustness"))
                 or sim.get("cover_clip_starts") or sim.get("clip_start_reset_prob")):
@@ -187,11 +196,14 @@ def validate(cfg, workers=1):
         if w["window"] < 2:
             raise ValueError("Full-motion world-model windows need at least two states")
     if getup := cfg.get("getup"):
+        active = getup.get("robot_ids", ["roban"])
+        if (not isinstance(active, list) or not active or len(set(active)) != len(active)
+                or not set(active).issubset({r["id"] for r in robots})):
+            raise ValueError("getup.robot_ids must select unique robots in the checkpoint")
         if (recipe != "full_motion" or cfg.get("stubborn") or sim.get("robustness")
                 or sim["backend"] != "mjwarp" or data.get("reset_sampling") != "hybrid_return"
-                or sim["lie_down_reset_prob"] or t.get("root_tracking")
-                or "roban" not in {robot["id"] for robot in robots}):
-            raise ValueError("SuperMimic Get-up requires the Roban tracking layout and MJWarp")
+                or sim["lie_down_reset_prob"] or t.get("root_tracking")):
+            raise ValueError("SuperMimic Get-up requires the full-motion tracking layout and MJWarp")
         if (getup["push_iteration"] < 0
                 or not 0 < t["update_to_data_ratio"] <= 1
                 or not 0 < t["gamma"] < 1

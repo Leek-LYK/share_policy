@@ -81,6 +81,9 @@ class RobotEnv:
             self.robot_geoms = tensor(np.flatnonzero(self.model.geom_bodyid != 0), device, torch.long)
             self.com_width = self.com_width * self.base_com.new_tensor((0.5, 1.0, 1.0))
         self.graph = None
+        self.reward_graph = None
+        self.reset_graph = None
+        self.read_graph = None
         self.gpu_initialized = False
         self.paper_dynamics = None
         self.sim_compile_seconds = 0.0
@@ -117,13 +120,16 @@ class RobotEnv:
                 self.wm.stat.meaninertia = wp.zeros(num_envs, dtype=float)
                 d = mj.MjData(self.model)
                 mj.mj_forward(self.model, d)
+                # Budget constraints per morphology without inflating all worlds.
+                njmax = cfg.get("njmax_by_robot", {}).get(spec.id, cfg.get("njmax", 384))
                 self.wd = mw.put_data(self.model, d, nworld=num_envs, nconmax=cfg.get("nconmax", 96),
-                                      njmax=cfg.get("njmax", 384))
+                                      njmax=njmax)
+                if spec.id in cfg.get("njmax_by_robot", {}):
+                    print(f"{spec.id} on {self.device}: MJWarp njmax={self.wd.njmax}", flush=True)
                 self.qpos, self.qvel, self.ctrl, self.qacc_ws = (
                     wp.to_torch(x) for x in (self.wd.qpos, self.wd.qvel, self.wd.ctrl, self.wd.qacc_warmstart)
                 )
-                if self.getup_push is not None:
-                    self.qacc = wp.to_torch(self.wd.qacc)
+                self.qacc = wp.to_torch(self.wd.qacc)
                 self.friction = wp.to_torch(self.wm.geom_friction)
                 self.com = wp.to_torch(self.wm.body_ipos)
                 if self.payload_max:
@@ -135,6 +141,9 @@ class RobotEnv:
                     self.peak_constraints = torch.zeros((), dtype=torch.int32, device=device)
                     self.peak_contacts = torch.zeros_like(self.peak_constraints)
                     self.peak_collision_pairs = torch.zeros_like(self.peak_constraints)
+                    # Warp captures raw addresses outside PyTorch's graph pool.
+                    # Keep the reduction output alive across every graph replay.
+                    self.capacity_max = torch.empty_like(self.peak_constraints)
                 if self.friction.shape[0] != num_envs or self.com.shape[0] != num_envs:
                     raise RuntimeError("The MJWarp model did not allocate per-world randomization")
                 if paper_dynamics:
@@ -167,12 +176,13 @@ class RobotEnv:
             self.sim_compile_seconds += time.perf_counter() - clock
 
     @contextlib.contextmanager
-    def _stream(self):
+    def _stream(self, *, wait=True):
         source = torch.cuda.current_stream(self.device)
         self.torch_warp_stream.wait_stream(source)
         with self.wp.ScopedStream(self.warp_stream, sync_enter=False, sync_exit=False):
             yield
-        source.wait_stream(self.torch_warp_stream)
+        if wait:
+            source.wait_stream(self.torch_warp_stream)
 
     def _commit(self, mask, state, xi):
         p, v = self.qpos.clone(), self.qvel.clone()
@@ -227,9 +237,18 @@ class RobotEnv:
     @torch.no_grad()
     def reset(self, mask, frames=None, lie=None, randomize=True, *, cover_clips=False):
         # Fixed shape on GPU, including resets with no completed environment.
-        device = self.device
         if self.getup is not None and not mask.any():
             return
+        if self.reset_graph is not None and frames is None and lie is None and randomize and not cover_clips:
+            frames = self.reset_graph(self._reset, mask)
+        else:
+            frames = self._reset(mask, frames, lie, randomize, cover_clips=cover_clips)
+        # Publish the next distribution after sampling, outside the graph.
+        if self.reset_sampler is not None:
+            self.reset_sampler.reset(frames, mask)
+
+    def _reset(self, mask, frames=None, lie=None, randomize=True, *, cover_clips=False):
+        device = self.device
         clip_starts = self.motion.training_clip_starts
         covered = min(self.n, len(clip_starts)) if cover_clips else 0
         sample_frames = frames is None
@@ -340,8 +359,7 @@ class RobotEnv:
         if self.robustness:
             self.upright_streak.masked_fill_(mask, 0)
         self.reset_counts.add_(torch.stack((mask.sum(), (mask & lie).sum())))
-        if self.reset_sampler is not None:
-            self.reset_sampler.reset(frames, mask)
+        return frames
 
     def state(self):
         q = torch.nn.functional.normalize(self.qpos[..., 3:7], dim=-1)
@@ -419,13 +437,13 @@ class RobotEnv:
         self.push_count.add_(pushed.sum())
         return pushed
 
-    def _physics(self, target):
+    def _physics(self, target, *, defer=False):
         if self.actuator_order is not None:
             target = target.index_select(-1, self.actuator_order)
         if self.cfg["backend"] == "mjwarp":
             command = self.ctrl if self.paper_dynamics is None else self.paper_dynamics.target
             command.copy_(target)
-            with self._stream():
+            with self._stream(wait=not defer):
                 if self.graph is None:
                     start = time.perf_counter()
                     # Preload the official kernels before capturing exactly four substeps.
@@ -436,20 +454,18 @@ class RobotEnv:
                                 self.paper_dynamics.set_delayed_control(self.ctrl, substep)
                             self.mw.step(self.wm, self.wd)
                             if self.check_warp_capacity:
-                                torch.maximum(self.peak_constraints, self.constraints.max(), out=self.peak_constraints)
-                                torch.maximum(self.peak_contacts, self.contacts.max(), out=self.peak_contacts)
-                                torch.maximum(self.peak_collision_pairs, self.collision_pairs.max(),
-                                              out=self.peak_collision_pairs)
+                                for counts, peak in ((self.constraints, self.peak_constraints),
+                                                     (self.contacts, self.peak_contacts),
+                                                     (self.collision_pairs, self.peak_collision_pairs)):
+                                    torch.amax(counts, dim=None, out=self.capacity_max)
+                                    torch.maximum(peak, self.capacity_max, out=peak)
                         if self.paper_dynamics is not None:
                             self.paper_dynamics.finish_control()
                     self.graph = cap.graph
                     self.sim_compile_seconds += time.perf_counter() - start
                 self.wp.capture_launch(self.graph)
-            if self.check_warp_capacity:
-                within_capacity = ((self.peak_constraints <= self.wd.njmax) &
-                                   (self.peak_contacts <= self.wd.naconmax) &
-                                   (self.peak_collision_pairs <= self.wd.naconmax))
-                torch._assert_async(within_capacity, f"{self.spec.id}: MJWarp capacity exceeded; increase njmax/nconmax")
+            if not defer:
+                self._check_capacity()
         else:
             ctrl = target.numpy()
             for i, (model, d) in enumerate(zip(self.models, self.data, strict=True)):
@@ -458,16 +474,46 @@ class RobotEnv:
                 self.qpos[i].copy_(torch.from_numpy(d.qpos))
                 self.qvel[i].copy_(torch.from_numpy(d.qvel))
 
+    def _check_capacity(self):
+        if self.check_warp_capacity:
+            within_capacity = ((self.peak_constraints <= self.wd.njmax) &
+                               (self.peak_contacts <= self.wd.naconmax) &
+                               (self.peak_collision_pairs <= self.wd.naconmax))
+            torch._assert_async(within_capacity, f"{self.spec.id}: MJWarp capacity exceeded; increase njmax/nconmax")
+
     @torch.no_grad()
     def step(self, native_action, auto_reset=True, *, reward_terms=False, recorded_action=None):
+        before = self.begin_step(self.prepare_step(self.state(), native_action, recorded_action))
+        after = self.read_step(before, auto_reset)
+        return self.finish_step(before, after, auto_reset, reward_terms=reward_terms)
+
+    @torch.no_grad()
+    def prepare_step(self, s, native_action, recorded_action=None):
+        """Reuse the exact pre-step state seen by the policy."""
         a = native_action.clamp(-self.cfg["action_clip"], self.cfg["action_clip"])
         recorded = a if recorded_action is None else recorded_action.clamp(
             -self.cfg["action_clip"], self.cfg["action_clip"])
-        s = self.state()
         a_prev, xi, f, ep = self.a_prev.clone(), self.xi.clone(), self.f.clone(), self.ep_step.clone()
         immune = self.getup_immune.clone() if self.getup is not None else None
         target = self.default + self.scale * a + xi[:, self.offset_slice]
-        self._physics(target)
+        return (s, a, recorded, a_prev, xi, f, ep, immune), target
+
+    @torch.no_grad()
+    def begin_step(self, prepared, *, defer=False):
+        before, target = prepared
+        self._physics(target, defer=defer)
+        return before
+
+    @torch.no_grad()
+    def read_step(self, before, auto_reset=True, *, deferred=False):
+        if deferred:
+            torch.cuda.current_stream(self.device).wait_stream(self.torch_warp_stream)
+            self._check_capacity()
+        if self.read_graph is not None and auto_reset:
+            return self.read_graph(self._read_state, before[0])
+        return self._read_state(before[0], auto_reset)
+
+    def _read_state(self, s, auto_reset=True):
         s1 = self.state()  # snapshot BEFORE any reset
         finite = torch.isfinite(s1).all(-1)
         invalid = None
@@ -476,10 +522,20 @@ class RobotEnv:
             invalid = ~(finite & torch.isfinite(self.qacc).all(-1) & torch.isfinite(self.qacc_ws).all(-1))
             self.getup_push_invalid_states.add_(invalid.sum())
             s1 = torch.where(invalid[:, None], s, s1)
+        elif auto_reset and getattr(self, "reset_invalid_worlds", False):
+            invalid = ~(finite & torch.isfinite(self.qacc).all(-1) & torch.isfinite(self.qacc_ws).all(-1))
+            # Never feed a corrupt post-step state into reward or normalization.
+            s1 = torch.where(invalid[:, None], s, s1)
         elif self.device.type == "cuda":
             torch._assert_async(finite.all(), f"{self.spec.id}: non-finite physical state")
         elif not finite.all():
             raise FloatingPointError("Non-finite physical state")
+        return s1, invalid
+
+    @torch.no_grad()
+    def finish_step(self, before, after_step, auto_reset=True, *, reward_terms=False, check_invalid=True):
+        s, a, recorded, a_prev, xi, f, ep, immune = before
+        s1, invalid = after_step
         end = self.motion.clip_end[self.motion.clip_id[f]]
         next_f = torch.minimum(f + 1, end)
         after = unflatten_state(s1)
@@ -496,7 +552,10 @@ class RobotEnv:
             self.bad_tracking.copy_(bad)
             reward = (base_reward, {"keypoint_error": error, "bad_tracking": bad}) if reward_terms else base_reward
         else:
-            reward = self.mdp.reward(after, next_f, recorded, a_prev, terms=reward_terms)
+            if self.reward_graph is not None and not reward_terms:
+                reward = self.reward_graph(self.mdp.reward, after, next_f, recorded, a_prev)
+            else:
+                reward = self.mdp.reward(after, next_f, recorded, a_prev, terms=reward_terms)
             terminated = self.mdp.termination(after, next_f)
             truncated = (next_f >= end) | timed_out
         if immune is not None:
@@ -523,7 +582,7 @@ class RobotEnv:
                 self.recovery_counts.add_(torch.stack((ended.sum(), (ended & (self.upright_streak >= hold)).sum())))
             ended = terminated | truncated
             cut = torch.zeros_like(ended) if immune is not None else None
-            if self.getup_push is not None:
+            if invalid is not None and check_invalid:
                 if invalid.any():
                     ids = invalid.nonzero().flatten()
                     fields = {name: value[ids] for name, value in (
@@ -536,6 +595,7 @@ class RobotEnv:
                           f"reference_frames={f[ids].tolist()} | {defects}", flush=True)
                     with self._stream():
                         self.mw.reset_data(self.wm, self.wd, reset=self.wp.from_torch(invalid))
+            if self.getup_push is not None:
                 if self.getup is None or self.getup_stage >= 2:
                     pushed = self.apply_getup_push(ended)
                     if self.getup is not None:
@@ -546,6 +606,9 @@ class RobotEnv:
                 if immune is not None:
                     discard = immune | self.getup_pushed | invalid
                     self.reset_sampler.observe(f, ep, feedback, terminated, truncated, self.is_lie, discard=discard)
+                elif getattr(self, "reset_invalid_worlds", False):
+                    # Treat a numerical reset as a time limit, not a policy fall.
+                    self.reset_sampler.observe(f, ep, feedback, terminated & ~invalid, truncated | invalid, self.is_lie)
                 elif invalid is not None:
                     self.reset_sampler.observe(f, ep, feedback, terminated, truncated, self.is_lie, discard=invalid)
                 else:
@@ -555,6 +618,8 @@ class RobotEnv:
                    terminated=terminated, truncated=truncated)
         if self.stubborn:
             row["unstable"] = unstable
+        if invalid is not None:
+            row["invalid"] = invalid
         if immune is not None and auto_reset:
             row.update(immune=immune, cut=cut, invalid=invalid)
         if reward_terms:

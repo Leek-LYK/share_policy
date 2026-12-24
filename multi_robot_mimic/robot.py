@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 import yaml
 
-from .geometry import quat_to_mat
+from .geometry import axis_angle_to_mat, matmul, matvec, quat_to_mat
 from .kinematics import G1Kinematics
 from . import g1_control
 
@@ -105,6 +105,14 @@ def load_robot(robot, sim):
     elif mode == "joint_pd":
         raw = yaml.safe_load(project_path(cfg["control_file"]).read_text())
         control = raw["training"]["control"]
+        if cfg.get("unitree_rl_profile"):
+            from .unitree_h12 import PROFILE, apply_profile
+            if cfg["id"] != "Unitree_H1_2" or cfg["unitree_rl_profile"] != PROFILE:
+                raise ValueError("Unexpected Unitree RL profile")
+            apply_profile(spec, raw, names)
+            armature = np.array([control["armature"][n] for n in names])
+            if cfg["id"] in sim.get("joint_armature", {}):
+                raise ValueError("Remove the legacy H1_2 armature override for Unitree RL")
         effort_by_joint = dict(zip(raw["control_joints"]["names"], control["effort_limit"], strict=True))
         effort = np.array([effort_by_joint[n] * control["effort_limit_scale"] for n in names])
         kp, kd = (np.array([control[k][n] for n in names]) for k in ("stiffness", "damping"))
@@ -118,6 +126,13 @@ def load_robot(robot, sim):
         scale = 0.25 * effort / kp
     else:
         raise ValueError(f"Unknown robot control source {mode}")
+    override = sim.get("joint_armature", {}).get(cfg["id"])
+    if override is not None:
+        if set(override) != set(names):
+            raise ValueError(f"{cfg['id']}: armature must cover exactly the controlled joints")
+        armature = np.array([override[n] for n in names], dtype=float)
+        if not np.isfinite(armature).all() or (armature < 0).any():
+            raise ValueError("Invalid rotor inertia")
     if sim.get("normalize_action_effort", False):
         # MorphMimic Eq. (3) and Uni-SuperMimic's G1 use the same effort fraction.
         scale = 0.25 * effort / kp
@@ -131,6 +146,11 @@ def load_robot(robot, sim):
     # inside each of the four physics substeps, on either simulator.
     for key in list(spec.keys):
         spec.delete(key)
+    if cfg.get("drop_unused_sensors", False):
+        # Training reads qpos and qvel directly. Some source sensors bind to
+        # original actuators that are replaced by the position drives below.
+        for sensor in list(spec.sensors):
+            spec.delete(sensor)
     for actuator in list(spec.actuators):
         spec.delete(actuator)
     for n, p, d, limit, a in zip(names, kp, kd, effort, armature, strict=True):
@@ -151,6 +171,15 @@ def load_robot(robot, sim):
                 geom.priority = ground_priority
     spec.option.timestep = sim["sim_dt"]
     spec.option.integrator = mj.mjtIntegrator.mjINT_IMPLICITFAST
+    if sim.get("mjwarp_newton", False):
+        # Keep CPU evaluation and MJWarp on the same supported solver.
+        spec.option.noslip_iterations = 0
+        spec.option.solver = mj.mjtSolver.mjSOL_NEWTON
+        spec.option.jacobian = mj.mjtJacobian.mjJAC_AUTO
+        if np.any(src.geom_margin) or np.any(src.pair_margin):
+            # Nonzero box margins require the fallback CCD implementation.
+            spec.option.disableflags |= (int(mj.mjtDisableBit.mjDSBL_MULTICCD)
+                                         | int(mj.mjtDisableBit.mjDSBL_NATIVECCD))
     if uni_domain:
         spec.option.cone = mj.mjtCone.mjCONE_PYRAMIDAL
     if sim.get("party_solver", False):
@@ -307,5 +336,43 @@ class RobotKinematics(G1Kinematics):
         self.style_indices = [robot.tracked.index(n) for n in robot.style_bodies]
         self.q_lo, self.q_hi = tensor(robot.lower, device), tensor(robot.upper, device)
 
+    def prepare_batched_fk(self):
+        """Group siblings by tree depth so each level needs only one set of kernels."""
+        levels = [[0]]
+        depth = [0]
+        for i, parent in enumerate(self.parent[1:], 1):
+            d = depth[parent] + 1
+            depth.append(d)
+            if len(levels) == d:
+                levels.append([])
+            levels[d].append(i)
+        index = lambda rows: tensor(rows, self.device, torch.long)
+        order = [i for level in levels for i in level]
+        self.tracked_order = index([order.index(i) for i in self.tracked_idx])
+        self.levels = []
+        for parents, children in zip(levels, levels[1:]):
+            ix = index(children)
+            self.levels.append((index([parents.index(self.parent[i]) for i in children]),
+                                index([self.joint_idx[i] for i in children]),
+                                self.off_p[ix], self.off_R[ix], self.axes[ix]))
+
+    def _batched_fk(self, p, R, v, w, q, qd):
+        p, R, v, w = p.unsqueeze(-2), R.unsqueeze(-3), v.unsqueeze(-2), w.unsqueeze(-2)
+        levels = [(p, R, v, w)]
+        for parent, joint, offset, rotation, axis in self.levels:
+            pp, rp, vp, wp = (x.index_select(dim, parent)
+                              for x, dim in zip((p, R, v, w), (-2, -3, -2, -2)))
+            p = pp + matvec(rp, offset)
+            base = matmul(rp, rotation)
+            R = matmul(base, axis_angle_to_mat(axis, q.index_select(-1, joint)))
+            w = wp + matvec(base, axis) * qd.index_select(-1, joint).unsqueeze(-1)
+            v = vp + torch.cross(wp, p - pp, dim=-1)
+            levels.append((p, R, v, w))
+        return tuple(torch.cat(parts, dim).index_select(dim, self.tracked_order)
+                     for parts, dim in zip(zip(*levels), (-2, -3, -2, -2)))
+
     def forward(self, p, R, v, w, q, qd, all_bodies=False):
-        return super().forward(p, R, v, w, F.pad(q, (0, 1)), F.pad(qd, (0, 1)), all_bodies)
+        q, qd = F.pad(q, (0, 1)), F.pad(qd, (0, 1))
+        if not all_bodies and hasattr(self, "levels"):
+            return self._batched_fk(p, R, v, w, q, qd)
+        return super().forward(p, R, v, w, q, qd, all_bodies)
